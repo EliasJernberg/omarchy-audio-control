@@ -342,6 +342,7 @@ FloatingWindow {
       const rootUrl = JSON.stringify(url.pathToFileURL(path.join(tmp, 'pluginQml')).href + '/')
       const qmlFixture = `
 import QtQuick
+import QtTest as Test
 import Quickshell
 import Quickshell.Io
 import qs.Commons
@@ -354,10 +355,17 @@ ShellRoot {
   property var advanced: null
   property var advancedWindow: null
   property var advancedScope: null
+  property var advancedHero: null
+  property var advancedKeyCatcher: null
   property var panelHero: null
   property var panelKeyCatcher: null
+  property var balanceRow: null
+  property var balanceSlider: null
+  property real balanceCommit: NaN
   property int step: 0
   property bool failed: false
+
+  Test.TestCase { id: keyboard; name: "LocalizedBalanceKeys"; when: false; optional: true }
 
   QtObject {
     id: hostBar
@@ -419,6 +427,27 @@ ShellRoot {
     return found
   }
 
+  function checkBalanceKeys() {
+    var ordinaryRow = descendants(advancedWindow).find(function(i) {
+      return i.isAudioRow && i.visible && i.balanceMode !== true
+    })
+    advanced.activeRow = balanceRow
+    if (!check(advancedKeyCatcher.activeFocus, "Advanced key catcher lacks focus")) return false
+    if (!check(ordinaryRow && ordinaryRow.LayoutMirroring.enabled === AudioI18n.rightToLeft,
+        "Balance selection changed mirroring on other rows")) return false
+    if (!check(balanceRow.LayoutMirroring.enabled === AudioI18n.rightToLeft
+        && !balanceSlider.LayoutMirroring.enabled, "Balance slider layout direction is incorrect")) return false
+    balanceCommit = NaN
+    keyboard.keyClick(Qt.Key_Left)
+    if (!check(balanceCommit === -0.1, "Left key must favor the left channel: " + balanceCommit)) return false
+    balanceCommit = NaN
+    keyboard.keyClick(Qt.Key_Right)
+    if (!check(balanceCommit === 0.1, "Right key must favor the right channel: " + balanceCommit)) return false
+    advanced.activeRow = ordinaryRow
+    return check(advancedKeyCatcher.LayoutMirroring.enabled === AudioI18n.rightToLeft,
+      "Advanced key catcher mirroring did not resume after leaving balance")
+  }
+
   Component.onCompleted: {
     service = create("core/Service.qml", { backendPreparationCommand: ["/bin/false"] })
     if (!service) return
@@ -431,11 +460,28 @@ ShellRoot {
     if (!check(!!advancedWindow, "Advanced window missing")) return
     advancedScope = advItems.find(function(i) { return i.LayoutMirroring !== undefined && i.focus === true })
     if (!check(!!advancedScope, "Advanced FocusScope missing")) return
+    advancedHero = advItems.find(function(i) { return i.title === "Audio" && i.meta !== undefined })
+    if (!check(!!advancedHero, "Advanced PanelHero missing")) return
+    advancedKeyCatcher = advItems.find(function(i) { return i.blocked !== undefined && i.LayoutMirroring !== undefined })
+    if (!check(!!advancedKeyCatcher, "Advanced PanelKeyCatcher missing")) return
     var panelItems = descendants(panel)
     panelHero = panelItems.find(function(i) { return i.title === "Audio" && i.meta !== undefined })
     if (!check(!!panelHero, "Panel PanelHero missing")) return
     panelKeyCatcher = panelItems.find(function(i) { return i.blocked !== undefined && i.LayoutMirroring !== undefined })
     if (!check(!!panelKeyCatcher, "Panel PanelKeyCatcher missing")) return
+    balanceRow = advItems.find(function(i) { return i.balanceMode === true })
+    if (!check(!!balanceRow, "Advanced balance row missing")) return
+    balanceSlider = descendants(balanceRow).find(function(i) { return i.minimum === -1 })
+    if (!check(!!balanceSlider, "Advanced balance slider missing")) return
+    // Enable the real row without requiring a live stereo PipeWire device.
+    advancedWindow.visible = true
+    for (var item = balanceRow; item; item = item.parent) {
+      if (!item.visible) item.visible = true
+    }
+    balanceRow.enabled = true
+    balanceRow.value = 0
+    balanceRow.committed.connect(function(value) { root.balanceCommit = value })
+    advanced.focusCatcher()
   }
 
   Process { id: writer }
@@ -450,19 +496,22 @@ ShellRoot {
     running: !root.failed
     repeat: true
     onTriggered: {
+      if (!root.check(root.advancedWindow.title === "Advanced Audio Control",
+          "Hyprland window title changed in " + AudioI18n.language)) return
+      if (!root.check(root.advancedHero.title === root.panelHero.title,
+          "Advanced heading did not localize in " + AudioI18n.language)) return
       if (root.step === 0) {
         if (!root.check(AudioI18n.language === "en", "Expected en, got " + AudioI18n.language)) return
         if (!root.check(AudioI18n.rightToLeft === false, "en must be LTR")) return
-        if (!root.check(root.advancedWindow.title === "Advanced Audio Control", "en window title: " + root.advancedWindow.title)) return
         if (!root.check(root.panelHero.title === "Audio", "en panel title: " + root.panelHero.title)) return
         if (!root.check(root.panelHero.meta === "Output unavailable", "en panel meta: " + root.panelHero.meta)) return
         if (!root.check(root.advanced.tabSpecs[0].label === "Devices", "en tab 0: " + root.advanced.tabSpecs[0].label)) return
+        if (!root.checkBalanceKeys()) return
         root.setLang("fr")
       } else if (root.step === 1) {
         if (!root.check(AudioI18n.language === "fr", "Expected fr, got " + AudioI18n.language)) return
         if (!root.check(AudioI18n.rightToLeft === false, "fr must be LTR")) return
         if (!root.check(AudioI18n.formatNumber(44.1, 1) === "44,1", "fr decimal: " + AudioI18n.formatNumber(44.1, 1))) return
-        if (!root.check(root.advancedWindow.title === "Contrôle audio avancé", "fr title: " + root.advancedWindow.title)) return
         if (!root.check(root.panelHero.meta === "Sortie indisponible", "fr panel meta: " + root.panelHero.meta)) return
         if (!root.check(root.advanced.tabSpecs[0].label === "Périphériques", "fr tab 0: " + root.advanced.tabSpecs[0].label)) return
         root.setLang("ar")
@@ -471,24 +520,22 @@ ShellRoot {
         if (!root.check(AudioI18n.rightToLeft === true, "ar must be RTL")) return
         if (!root.check(root.advancedScope.LayoutMirroring.enabled === true, "ar must enable Advanced LayoutMirroring")) return
         if (!root.check(root.panelKeyCatcher.LayoutMirroring.enabled === true, "ar must enable Panel LayoutMirroring")) return
-        if (!root.check(root.advancedWindow.title === "التحكم المتقدم بالصوت", "ar title: " + root.advancedWindow.title)) return
         if (!root.check(root.panelHero.title === "الصوت", "ar panel title: " + root.panelHero.title)) return
         if (!root.check(root.panelHero.meta === "الإخراج غير متاح", "ar panel meta: " + root.panelHero.meta)) return
         if (!root.check(root.advanced.tabSpecs[0].label === "الأجهزة", "ar tab 0: " + root.advanced.tabSpecs[0].label)) return
+        if (!root.checkBalanceKeys()) return
         root.setLang("ja")
       } else if (root.step === 3) {
         if (!root.check(AudioI18n.language === "ja", "Expected ja, got " + AudioI18n.language)) return
         if (!root.check(AudioI18n.rightToLeft === false, "ja must be LTR")) return
         if (!root.check(root.advancedScope.LayoutMirroring.enabled === false, "ja must disable Advanced LayoutMirroring")) return
         if (!root.check(root.panelKeyCatcher.LayoutMirroring.enabled === false, "ja must disable Panel LayoutMirroring")) return
-        if (!root.check(root.advancedWindow.title === "高度なオーディオ設定", "ja title: " + root.advancedWindow.title)) return
         if (!root.check(root.panelHero.title === "オーディオ", "ja panel title: " + root.panelHero.title)) return
         if (!root.check(root.advanced.tabSpecs[0].label === "デバイス", "ja tab 0: " + root.advanced.tabSpecs[0].label)) return
         root.setLang("ru")
       } else if (root.step === 4) {
         if (!root.check(AudioI18n.language === "ru", "Expected ru, got " + AudioI18n.language)) return
         if (!root.check(AudioI18n.formatNumber(44.1, 1) === "44,1", "ru decimal: " + AudioI18n.formatNumber(44.1, 1))) return
-        if (!root.check(root.advancedWindow.title === "Расширенное управление звуком", "ru title: " + root.advancedWindow.title)) return
         if (!root.check(root.panelHero.title === "Аудио", "ru panel title: " + root.panelHero.title)) return
         if (!root.check(AudioI18n.tnf("scene.summary.devices", 2, AudioI18n.formatNumber(2)) === "2 устройства", "ru few plural")) return
         if (!root.check(AudioI18n.tnf("scene.summary.devices", 5, AudioI18n.formatNumber(5)) === "5 устройств", "ru many plural")) return
@@ -496,18 +543,15 @@ ShellRoot {
       } else if (root.step === 5) {
         if (!root.check(AudioI18n.language === "es-ES", "Expected es-ES, got " + AudioI18n.language)) return
         if (!root.check(AudioI18n.formatNumber(44.1, 1) === "44,1", "es-ES decimal: " + AudioI18n.formatNumber(44.1, 1))) return
-        if (!root.check(root.advancedWindow.title === "Control de audio avanzado", "es-ES fallback title: " + root.advancedWindow.title)) return
         if (!root.check(root.advanced.tabSpecs[0].label === "Dispositivos", "es-ES tab 0: " + root.advanced.tabSpecs[0].label)) return
         root.setLang("zh-CN")
       } else if (root.step === 6) {
         if (!root.check(AudioI18n.language === "zh-CN", "Expected zh-CN, got " + AudioI18n.language)) return
-        if (!root.check(root.advancedWindow.title === "高级音频控制", "zh-CN title: " + root.advancedWindow.title)) return
         if (!root.check(root.panel.recordingTooltip === "输出不可用", "zh-CN tooltip: " + root.panel.recordingTooltip)) return
         root.setLang("pt-BR")
       } else if (root.step === 7) {
         if (!root.check(AudioI18n.language === "pt-BR", "Expected pt-BR, got " + AudioI18n.language)) return
         if (!root.check(AudioI18n.formatNumber(44.1, 1) === "44,1", "pt-BR decimal: " + AudioI18n.formatNumber(44.1, 1))) return
-        if (!root.check(root.advancedWindow.title === "Controle de áudio avançado", "pt-BR title: " + root.advancedWindow.title)) return
         console.log("I18N_QML_SUCCESS")
         Qt.quit()
       }
@@ -547,7 +591,7 @@ ShellRoot {
       for (const bad of ['I18N_QML_FAILURE', 'TypeError:', 'ReferenceError:', 'Binding loop']) {
         assert(!output.includes(bad), `Unexpected ${bad} in Quickshell output:\n${output}`)
       }
-      console.log('PASS: live offscreen Quickshell hot-switching (en -> fr -> ar RTL -> ja -> ru -> es-ES -> zh-CN -> pt-BR) on Panel.qml & AdvancedAudio.qml')
+      console.log('PASS: live Quickshell language switching, stable Hyprland window title, and physical stereo balance keys in LTR and RTL')
 
       // Also verify cold startup directly in RTL Arabic (OMARCHY_LANGUAGE_FILE="ar" before launch).
       fs.writeFileSync(langFile, 'ar\n')

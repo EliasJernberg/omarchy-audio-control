@@ -133,6 +133,12 @@ assert.deepEqual(
 // When replacement virtual source is absent, raw mic reappears.
 const withoutReplacement = Model.classifyAudioNodes([micRaw], hints, virtualOutputs)
 assert.deepEqual(withoutReplacement.sources.map(n => n.name), ['alsa_input.raw'])
+assert.equal(withHintsPreReady.isPlatformHidden(sinkHidden.name), true)
+assert.equal(withHintsPreReady.isPlatformHidden(micRaw.name), true)
+assert.equal(withoutReplacement.isPlatformHidden(micRaw.name), false)
+const replacementOnly = Model.classifyAudioNodes([micVirtualPreReady], hints, virtualOutputs)
+assert.equal(replacementOnly.isPlatformHidden(micRaw.name), true, 'An absent cached microphone can also be replaced')
+assert.equal(replacementOnly.isPlatformHidden(sinkHidden.name), true, 'An absent cached sink can also be hidden')
 
 // ---------------------------------------------------------------------------
 // 3. virtualInputState, usableInputNode, isMutableAudioNode, levels & balance
@@ -192,9 +198,17 @@ assert.equal(Model.virtualInputState(micVirtualReady, {
   const panelSource = fs.readFileSync(require.resolve('../qml/panels/Panel.qml'), 'utf8')
   const requests = []
   const levels = []
+  let userHidden = []
   const context = {
     Model,
+    AudioI18n: { t(_key, fallback) { return fallback } },
     nodes: [sinkVisible, micVirtualReady],
+    cachedAudioSinks: [],
+    cachedAudioSources: [],
+    displayAudioSinks: [],
+    displayAudioSources: [],
+    preferredOutputName: '',
+    preferredInputName: '',
     sink: sinkVisible,
     volumeSink: sinkVisible,
     source: micVirtualReady,
@@ -212,7 +226,19 @@ assert.equal(Model.virtualInputState(micVirtualReady, {
     pendingStreamRoute: null,
     streamOutputMenuOpen: false,
     sceneController: { busy: false },
-    rulesStore: { busy: false },
+    rulesStore: {
+      busy: false,
+      get sinks() { return context.nodeGroups.sinks },
+      get sources() { return context.nodeGroups.sources },
+      get playbackStreams() { return context.nodeGroups.playbackStreams },
+      get recordingStreams() { return context.nodeGroups.recordingStreams },
+      get routeSources() { return this.sources.filter(n => context.usableInputNode(n)) },
+      rules: Model.parseAudioRules(''),
+      isHidden(name) { return userHidden.includes(name) },
+      isPlatformHidden(name) { return context.nodeGroups.isPlatformHidden(name) },
+      nodeLabel: Model.nodeLabel
+    },
+    get nodeGroups() { return Model.classifyAudioNodes(this.nodes, hints, this.outputState) },
     interactionErrorTimer: { restart() {}, stop() {} },
     audioService: {
       ready: true,
@@ -229,8 +255,26 @@ assert.equal(Model.virtualInputState(micVirtualReady, {
   for (const match of panelSource.matchAll(/^  function \w+\([^\n]*\) \{[\s\S]*?^  \}/gm))
     vm.runInContext(match[0], context)
   for (const [kind, name] of [
+    ['bool', 'serviceReady'],
     ['bool', 'routeMutationBusy'],
     ['bool', 'directDeviceMutationBusy'],
+    ['var', 'candidateSinks'],
+    ['var', 'candidateSources'],
+    ['var', 'candidateStreams'],
+    ['var', 'rawAudioSinks'],
+    ['var', 'rawAudioSources'],
+    ['var', 'audioSinks'],
+    ['var', 'audioSources'],
+    ['var', 'audioStreams'],
+    ['var', 'recordingStreams'],
+    ['var', 'playbackRouteTargets'],
+    ['var', 'recordingRouteTargets'],
+    ['var', 'playbackRouteDefault'],
+    ['var', 'routeTargetIndex'],
+    ['var', 'streamOutputOptions'],
+    ['var', 'recordingInputOptions'],
+    ['var', 'activeOutputRowNode'],
+    ['var', 'activeInputRowNode'],
     ['bool', 'inputPeakSupported'],
     ['real', 'inputVolume'],
     ['bool', 'inputMuted'],
@@ -266,6 +310,111 @@ assert.equal(Model.virtualInputState(micVirtualReady, {
   assert.equal(requests.length, 1)
   assert.equal(requests[0].method, 'default.set')
   assert.deepEqual({ ...requests[0].params.identity }, { generation: 'g1', id: 4, serial: '104' })
+  requests[0].callback({ outcome: 'applied' }, null)
+  requests.length = 0
+
+  context.outputState = virtualOutputs
+  context.nodes = [sinkVisible, sinkHidden, micRaw, micVirtualReady, playbackVisible, recordingVisible]
+  context.sink = sinkHidden
+  context.source = micRaw
+  // The display snapshots may still hold the old rows while the mixer refreshes.
+  context.displayAudioSinks = [sinkHidden, sinkVisible]
+  context.displayAudioSources = [micRaw, micVirtualReady]
+  assert.deepEqual(Array.from(context.audioSinks), [sinkVisible])
+  assert.deepEqual(Array.from(context.audioSources), [micVirtualReady])
+  assert.equal(context.activeOutputRowNode, null)
+  assert.equal(context.activeInputRowNode, null)
+  context.preferredInputName = micVirtualReady.name
+  assert.equal(context.activeInputRowNode, micVirtualReady)
+  assert.equal(context.setDefaultSink(sinkHidden), false, 'A stale row cannot select a platform-hidden output')
+  assert.equal(context.setDefaultSource(micRaw), false, 'A stale row cannot select a replaced input')
+
+  assert.deepEqual(Array.from(context.streamOutputOptions, o => o.value), ['default:102', 'override:101'])
+  assert.deepEqual(Array.from(context.recordingInputOptions, o => o.value), ['default:103', 'override:104'])
+  for (const [stream, device, direction] of [
+    [playbackVisible, sinkHidden, 'playback'],
+    [recordingVisible, micRaw, 'recording']
+  ]) {
+    const serial = Model.nodeSerial(device)
+    assert.equal(context.setStreamRoute(stream, 'override:' + serial, direction), false)
+    assert.equal(context.interactionError, 'That application or device just changed; retry in a moment')
+    const before = requests.length
+    context.setStreamRoute(stream, 'default:' + serial, direction)
+    assert.equal(requests.length, before + 1)
+    const { method, params, callback } = requests.at(-1)
+    assert.equal(method, 'route.set')
+    assert.deepEqual({ ...params.target }, { generation: 'g1', id: device.id, serial })
+    assert.equal(params.mode, 'default')
+    callback({ outcome: 'applied' }, null)
+  }
+
+  context.cachedAudioSinks = [sinkHidden]
+  context.cachedAudioSources = [micRaw]
+  context.nodes = [sinkHidden, micVirtualPreReady, playbackVisible, recordingVisible]
+  assert.equal(context.audioSinks.length, 0, 'The output cache must not restore a hidden node')
+  assert.equal(context.audioSources.length, 0, 'The input cache must not restore a replaced node')
+  const onlyFollow = context.streamOutputOptions
+  assert.deepEqual(Array.from(onlyFollow, o => o.value), ['default:102'])
+  assert.equal(Model.streamCanChangeDestination(onlyFollow, '102', 'override'), true)
+  assert.equal(Model.streamCanChangeDestination(onlyFollow, '102', 'default'), false)
+
+  const duplicate = { ...sinkVisible, properties: { 'object.serial': '102' } }
+  const ambiguous = [sinkHidden, duplicate, playbackVisible]
+  context.nodes = ambiguous
+  assert.deepEqual(Array.from(context.streamOutputOptions), [], 'The graph has two nodes with the same serial')
+  assert.equal(context.setStreamRoute(playbackVisible, 'default:102', 'playback'), false)
+  assert.equal(context.interactionError, 'The audio destination is ambiguous; retry in a moment')
+  assert.equal(requests.length, 2)
+
+  const sameName = { ...sinkHidden, id: 8, properties: { 'object.serial': '108' } }
+  context.nodes = [sinkHidden, sameName, playbackVisible]
+  assert.deepEqual(Array.from(context.streamOutputOptions), [], 'Hidden names must be unique across the graph')
+  assert.equal(context.setStreamRoute(playbackVisible, 'default:102', 'playback'), false)
+  assert.equal(context.interactionError, 'The audio destination is ambiguous; retry in a moment')
+  assert.equal(requests.length, 2)
+
+  context.nodes = [sinkVisible, sinkHidden, micRaw, playbackVisible, recordingVisible]
+  context.sink = sinkVisible
+  assert.equal(context.setStreamRoute(playbackVisible, 'default:102', 'playback'), false,
+    'A former default cannot satisfy a stale Follow default request')
+  assert.equal(requests.length, 2)
+  assert.deepEqual(Array.from(context.audioSources), [micRaw], 'The replaced input returns once the replacement leaves')
+  assert.deepEqual(Array.from(context.recordingInputOptions, o => o.value), ['default:103', 'override:103'])
+
+  userHidden = [sinkVisible.name]
+  assert.equal(context.audioSinks.length, 0)
+  assert.equal(context.activeOutputRowNode, sinkVisible, 'User-hidden defaults keep their compact summary behavior')
+  assert.deepEqual(Array.from(context.streamOutputOptions, o => o.value), ['default:101'])
+}
+
+{
+  const controllerSource = fs.readFileSync(require.resolve('../qml/routing/AudioRulesController.qml'), 'utf8')
+  const groupAvailability = controllerSource.match(/^  function outputGroupAvailable\([^\n]*\) \{[\s\S]*?^  \}/m)[0]
+  const groupId = '0123456789abcdef'
+  const group = { sink: 'omarchy_audio_group_' + groupId, members: ['speaker_a', 'speaker_b'] }
+  const managed = {
+    name: group.sink, isSink: true, ready: true,
+    properties: {
+      'application.id': 'ssupt.audio-control', 'node.virtual': 'true', 'omarchy.audio.group.id': groupId,
+      'object.serial': '111'
+    }
+  }
+  let visibleMembers = group.members
+  const outputGroupAvailable = vm.runInNewContext(groupAvailability + '\noutputGroupAvailable', {
+    Model,
+    groupMembers: g => g?.members ?? [],
+    liveInfo: () => ({ count: 0 }),
+    physInfo: name => ({ count: Number(visibleMembers.includes(name)) }),
+    isPlatformHidden: name => name === group.sink
+  })
+  assert.equal(outputGroupAvailable(group, managed), true, 'A hidden, healthy managed group can be followed')
+  const duplicate = { ...managed, properties: { ...managed.properties, 'object.serial': '112' } }
+  assert.deepEqual(Model.streamOutputOptions([], managed, null, null, Model.routeTargetIndex([managed, duplicate])),
+    [], 'Two managed sinks with the same name cannot be offered as a default')
+  assert.equal(outputGroupAvailable(group), false, 'A hidden group is unavailable for explicit selection')
+  assert.equal(outputGroupAvailable(group, { ...managed, properties: {} }), false, 'Group ownership remains required')
+  visibleMembers = ['speaker_a']
+  assert.equal(outputGroupAvailable(group, managed), false, 'Group members must remain available')
 }
 
 {

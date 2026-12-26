@@ -58,12 +58,18 @@ Panel {
     ? audioService.stores.preferences : Model.parseAudioPreferences("")
   readonly property string preferredOutputName: Model.preferredAudioNodeName(prefsStore, "output", sink, audioSinks)
   readonly property string preferredInputName: Model.preferredAudioNodeName(prefsStore, "input", source, audioSources)
+  readonly property var playbackRouteTargets: candidateSinks.filter(n => allowDevice(n, true))
+    .sort(Model.deviceSortComparator(rulesStore.rules.devices.favorites))
+  readonly property var recordingRouteTargets: rulesStore.routeSources.filter(n => !rulesStore.isHidden(Model.nodeName(n)))
+    .sort(Model.deviceSortComparator(rulesStore.rules.devices.favorites))
+  readonly property var playbackRouteDefault: outputSinkRouteAvailable(sink, true) ? sink : null
+  readonly property var routeTargetIndex: Model.routeTargetIndex(nodes)
   readonly property var streamOutputOptions: Model.streamOutputOptions(
-    displayAudioSinks.filter(outputSinkRouteAvailable), outputSinkRouteAvailable(sink) ? sink : null,
-    n => Model.isOutputGroupSink(n) ? AudioI18n.tf("common.outputGroupLabel", rulesStore.nodeLabel(n)) : rulesStore.nodeLabel(n), AudioI18n)
+    playbackRouteTargets, playbackRouteDefault,
+    n => Model.isOutputGroupSink(n) ? AudioI18n.tf("common.outputGroupLabel", rulesStore.nodeLabel(n)) : rulesStore.nodeLabel(n),
+    AudioI18n, routeTargetIndex)
   readonly property var recordingInputOptions: Model.recordingInputOptions(
-    rulesStore.routeSources.filter(n => !rulesStore.isHidden(Model.nodeName(n)))
-      .sort(Model.deviceSortComparator(rulesStore.rules.devices.favorites)), source, rulesStore.nodeLabel, AudioI18n)
+    recordingRouteTargets, source, rulesStore.nodeLabel, AudioI18n, routeTargetIndex)
   readonly property var volumeSink: Model.outputVolumeNode(nodes, sink, outputState)
   readonly property real outputVolume: audioNodeVolume(volumeSink)
   readonly property bool outputMuted: mutableAudioNode(volumeSink) && Model.readNodeMuted(volumeSink, false)
@@ -221,32 +227,33 @@ Panel {
   function usableInputNode(node) {
     return Model.usableInputNode(node, root.inputLoopbacks, root.outputState)
   }
-  function outputSinkRouteAvailable(node) {
+  function outputSinkRouteAvailable(node, followingDefault) {
     let name = Model.nodeName(node)
     let avail = serviceReady && audioService && audioService.outputs ? audioService.outputs.availability || ({}) : ({})
     if (!name || Model.mapValue(avail, name, true) === false) return false
-    let g = Model.isOutputGroupSink(name) ? rulesStore.groupForSink(name) : null
-    return !Model.isOutputGroupSink(name) || (!!g && rulesStore.outputGroupAvailable(g))
+    if (!Model.isOutputGroupSink(name)) return true
+    let g = rulesStore.groupForSink(name)
+    return !!g && rulesStore.outputGroupAvailable(g, followingDefault ? node : null)
   }
   function allowDevice(node, isOut) {
     let name = Model.nodeName(node)
-    return name !== "" && !rulesStore.isHidden(name)
+    return name !== "" && !rulesStore.isPlatformHidden(name) && !rulesStore.isHidden(name)
       && (isOut ? outputSinkRouteAvailable(node) : (usableInputNode(node) && mutableAudioNode(node)))
   }
   function buildDeviceList(candidates, current, isOut) {
     let list = candidates.filter(c => allowDevice(c, isOut))
     let curName = Model.nodeName(current)
-    if (curName !== "" && !rulesStore.isHidden(curName)
+    if (curName !== "" && !rulesStore.isPlatformHidden(curName) && !rulesStore.isHidden(curName)
         && (isOut || (usableInputNode(current) && mutableAudioNode(current))) && !list.includes(current))
       list.unshift(current)
     return list.slice().sort(Model.deviceSortComparator(rulesStore.rules.devices.favorites))
   }
   function activeDisplayNode(list, liveDefault, preferredName) {
-    if (liveDefault) {
-      let liveName = Model.nodeName(liveDefault)
+    let liveName = Model.nodeName(liveDefault)
+    if (liveDefault && !rulesStore.isPlatformHidden(liveName))
       return list.find(n => n === liveDefault || (liveName !== "" && Model.nodeName(n) === liveName)) || liveDefault
-    }
-    return preferredName !== "" ? (list.find(n => Model.nodeName(n) === preferredName) || null) : null
+    return preferredName !== "" && !rulesStore.isPlatformHidden(preferredName)
+      ? (list.find(n => Model.nodeName(n) === preferredName) || null) : null
   }
   function canExpandDeviceList(list, liveDefault) {
     return list.length > 1 || (list.length === 1 && list[0] !== liveDefault
@@ -419,12 +426,16 @@ Panel {
       return rejectAudioAction(tr("error.appOrDeviceChanged", "That application or device just changed; retry in a moment"))
     if (sceneController.busy || routeMutationBusy)
       return rejectAudioAction(tr("error.busyApplying", "Audio is applying another change; retry in a moment"))
+    let recording = direction === "recording"
     let target = null
-    for (let t of (direction === "recording" ? candidateSources : candidateSinks)) {
-      if (Model.nodeSerial(t) !== route.sink) continue
-      if (target) return rejectAudioAction(tr("error.ambiguousDestination", "The audio destination is ambiguous; retry in a moment"))
-      target = t
+    if (route.mode === "default") {
+      let liveDefault = recording ? source : playbackRouteDefault
+      if (Model.nodeSerial(liveDefault) === route.sink) target = liveDefault
+    } else {
+      target = (recording ? recordingRouteTargets : playbackRouteTargets).find(t => Model.nodeSerial(t) === route.sink)
     }
+    if (target && Model.routeTargetSerial(target, routeTargetIndex) !== route.sink)
+      return rejectAudioAction(tr("error.ambiguousDestination", "The audio destination is ambiguous; retry in a moment"))
     let identity = audioService.identityForNode(node)
     let targetId = audioService.identityForNode(target)
     if (!identity || !targetId)
@@ -513,7 +524,8 @@ Panel {
       tr("error.deviceChangedCheckMute", "An audio device just changed; check its mute state and retry"))
   }
   function setDefaultDevice(node, previous, direction) {
-    if (!mutableAudioNode(node)) return rejectAudioAction(tr("error.deviceChangedWait", "That device just changed; wait a moment and retry"))
+    if (rulesStore.isPlatformHidden(Model.nodeName(node)) || !mutableAudioNode(node))
+      return rejectAudioAction(tr("error.deviceChangedWait", "That device just changed; wait a moment and retry"))
     if (sceneController.busy || routeMutationBusy)
       return rejectAudioAction(tr("error.busyApplying", "Audio is applying another change; retry in a moment"))
     let identity = audioService.identityForNode(node)
@@ -567,6 +579,7 @@ Panel {
     service: root.audioService
     nodes: root.nodes
   }
+  PwObjectTracker { objects: [Pipewire.defaultAudioSink, root.rawSource].filter(Boolean) }
   PwNodePeakMonitor {
     id: inputPeakMonitor
     readonly property bool active: (root.opened || root.recordingApplicationCount > 0) && root.inputPeakSupported && !!root.source

@@ -68,15 +68,19 @@ Item {
     return g ? String(g.name || "") : String(Model.mapValue(rules.devices.aliases, String(name || ""), "") || "")
   }
   function nodeLabel(node) { return aliasFor(Model.nodeName(node)) || Model.nodeLabel(node, AudioI18n) }
+  function isPlatformHidden(name) { return nodeGroups.isPlatformHidden(name) }
   function isHidden(name) { return !groupForSink(name) && !!graphIndex.hiddenSet[String(name || "")] }
   function physInfo(name) { return graphIndex.phys[String(name || "")] || { count: 0, node: null } }
   function liveInfo(name) { return graphIndex.live[String(name || "")] || { count: 0, direction: "", node: null } }
   function groupMembers(group) { return group && group.members ? Model.listSnapshot(group.members).slice(0, 8) : [] }
-  function outputGroupAvailable(group) {
+  function outputGroupAvailable(group, liveDefault) {
     let members = groupMembers(group)
-    let v = group ? liveInfo(group.sink) : { count: 0, direction: "", node: null }
-    return members.length >= 2 && v.count === 1 && v.direction === "playback"
-      && Model.isManagedOutputGroupSink(v.node) && members.every(m => physInfo(m).count === 1)
+    if (!group || members.length < 2) return false
+    let v = liveInfo(group.sink)
+    let node = v.count === 1 && v.direction === "playback" ? v.node : null
+    if (v.count === 0 && liveDefault && Model.nodeName(liveDefault) === group.sink && isPlatformHidden(group.sink))
+      node = liveDefault
+    return Model.isManagedOutputGroupSink(node) && members.every(m => physInfo(m).count === 1)
   }
   function outputGroupMemberLevels(group) {
     return groupMembers(group).map(member => {

@@ -622,7 +622,8 @@ Item {
 
   FloatingWindow {
     id: window
-    title: AudioI18n.t("app.title", "Advanced Audio Control")
+    // Both Hyprland placement helpers match this native window title.
+    title: "Advanced Audio Control"
     visible: false
     color: Commons.Color.background
     implicitWidth: 680
@@ -631,6 +632,7 @@ Item {
     onVisibleChanged: if (!visible && !root.closingFromHost && root.shell && root.shell.hide) root.shell.hide("ssupt.audio-control")
 
     FocusScope {
+      id: windowScope
       anchors.fill: parent
       focus: true
       LayoutMirroring.enabled: AudioI18n.rightToLeft || Qt.application.layoutDirection === Qt.RightToLeft
@@ -640,6 +642,10 @@ Item {
       PanelKeyCatcher {
         id: keyCatcher
         anchors.fill: parent
+        // Channel balance uses physical left and right even in a mirrored panel.
+        LayoutMirroring.enabled: windowScope.LayoutMirroring.enabled
+          && (!root.activeRow || root.activeRow.balanceMode !== true)
+        LayoutMirroring.childrenInherit: false
         blocked: root.profileMenuCount > 0 || root.aliasEditingDevice !== "" || outputGroupCreateRow.nameFocused
         onMoveRequested: (dx, dy) => {
           if (root.recoveryConfirmOpen) {

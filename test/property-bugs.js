@@ -1253,7 +1253,7 @@ function makePanelContext() {
     outputVolume: 0.5, inputClipping: false, activeRecordingLabels: [], recordingApplicationCount: 0,
     defaultOutputError: '', defaultInputError: '', streamRouteSetError: '', interactionError: '',
     defaultSetPending: false, masterMutePending: false, pendingStreamRoute: null, streamOutputMenuOpen: false,
-    sceneController: { busy: false }, rulesStore: { busy: false }, outputGroups: { busy: false },
+    sceneController: { busy: false }, rulesStore: { busy: false, isPlatformHidden() { return false } }, outputGroups: { busy: false },
     interactionErrorTimer: { restart() {}, stop() {} },
     audioService: {
       ready: true, busy: false, transactionBusy: false,

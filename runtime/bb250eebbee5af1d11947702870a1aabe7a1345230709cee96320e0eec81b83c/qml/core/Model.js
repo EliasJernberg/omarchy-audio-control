@@ -135,29 +135,44 @@ function parsePlatformAudio(text) {
   }
   return hints
 }
-function platformHidesNode(name, hints, nodeNames) {
-  const value = typeof name === "string" ? name : String(name || "")
-  if (!value || !hints || typeof hints !== "object") return false
-  const hidden = Array.isArray(hints.hidden) ? hints.hidden : null
-  if (hidden) {
-    for (let i = 0; i < hidden.length && i < 64; i++) {
-      const pat = hidden[i]
-      if (pat && typeof pat.test === "function" && tryOr(() => pat.test(value), false)) return true
-    }
-  }
-  const replaced = Array.isArray(hints.replaced) ? hints.replaced : null
-  if (replaced && replaced.length > 0 && isList(nodeNames)) {
-    for (let j = 0; j < replaced.length && j < 64; j++) {
-      const entry = replaced[j]
-      if (!entry || !entry.node || !entry.by || typeof entry.node.test !== "function"
-          || typeof entry.by.test !== "function" || !tryOr(() => entry.node.test(value), false)) continue
-      for (let k = 0, limit = Math.min(nodeNames.length, 4096); k < limit; k++) {
-        const other = typeof nodeNames[k] === "string" ? nodeNames[k] : String(nodeNames[k] || "")
-        if (other && other !== value && tryOr(() => entry.by.test(other), false)) return true
+function platformNodeFilter(hints, nodeNames) {
+  const hidden = hints && Array.isArray(hints.hidden) ? hints.hidden.slice(0, 64) : []
+  const matches = (pattern, value) => pattern && typeof pattern.test === "function" && tryOr(() => pattern.test(value), false)
+  const replaced = hints && Array.isArray(hints.replaced) && isList(nodeNames)
+    ? hints.replaced.slice(0, 64).filter(r => r && r.node && r.by)
+      .map(r => ({ pattern: r.node, by: r.by, first: null, multiple: false })) : []
+  if (!hidden.length && !replaced.length) return () => false
+  const isReplaced = (r, name) => {
+    if (!matches(r.pattern, name)) return false
+    if (r.first === null) {
+      r.first = ""
+      // Only a distinct node can replace the queried name. Two distinct
+      // matches suffice, and each rule scans the graph at most once.
+      for (let i = 0, limit = Math.min(nodeNames.length, 4096); i < limit; i++) {
+        const other = String(nodeNames[i] || "")
+        if (!other || other === r.first || !matches(r.by, other)) continue
+        if (r.first) {
+          r.multiple = true
+          break
+        }
+        r.first = other
       }
     }
+    return r.multiple || (r.first !== "" && r.first !== name)
   }
-  return false
+  const byName = Object.create(null)
+  return value => {
+    const name = String(value || "")
+    if (!name) return false
+    // The classification and picker fallbacks often query the same node name.
+    if (byName[name] === undefined)
+      byName[name] = hidden.some(pattern => matches(pattern, name))
+        || replaced.some(r => isReplaced(r, name))
+    return byName[name]
+  }
+}
+function platformHidesNode(name, hints, nodeNames) {
+  return platformNodeFilter(hints, nodeNames)(name)
 }
 function lookupVirtualInput(node, outputs) {
   if (!node || node.audio || node.isStream === true || node.isSink === true) return null
@@ -285,26 +300,18 @@ const microphoneRecordingStreams = streams => Array.isArray(streams) ? streams.f
 }, true)) : []
 function classifyAudioNodes(nodes, platformHints, outputs) {
   const values = isList(nodes) ? nodes : []
-  const r = { sinks: [], sources: [], playbackStreams: [], recordingStreams: [] }
   const limit = Math.min(values.length, 4096)
-  const hasHidden = !!platformHints && Array.isArray(platformHints.hidden) && platformHints.hidden.length > 0
   const hasReplaced = !!platformHints && Array.isArray(platformHints.replaced) && platformHints.replaced.length > 0
-  const hasHints = hasHidden || hasReplaced
-  let nodeNames = null
-  if (hasReplaced) {
-    nodeNames = []
-    for (let i = 0; i < limit; i++) {
-      const nm = nodeName(values[i])
-      if (nm) nodeNames.push(nm)
-    }
-  }
+  const nodeNames = hasReplaced ? takeBounded(values, 4096, 4096, nodeName) : null
+  const isPlatformHidden = platformNodeFilter(platformHints, nodeNames)
+  const r = { sinks: [], sources: [], playbackStreams: [], recordingStreams: [], isPlatformHidden }
   for (let i = 0; i < limit; i++) {
     try {
       const node = values[i]
       if (!node) continue
       const name = nodeName(node)
+      if (isPlatformHidden(name)) continue
       const p = rawProps(node)
-      if (hasHints && platformHidesNode(name, platformHints, nodeNames)) continue
       if (node.isSink === true && name.charCodeAt(0) === 111) {
         const isGroup = RE_GROUP_SINK.test(name)
         if (isGroup || name === "omarchy_speaker_tuning") {
@@ -754,7 +761,24 @@ function uniqueNodeSerial(nodes, node) {
   for (let i = 0; i < nodes.length; i++) if (nodeSerial(nodes[i]) === serial && ++matches > 1) return ""
   return matches === 1 ? serial : ""
 }
-function deviceRouteOptions(devices, defaultDevice, followKey, followFallback, labelFor, tr) {
+function routeTargetIndex(nodes) {
+  // The picker addresses nodes by serial, WirePlumber by name. Both must
+  // resolve uniquely, including nodes that platform hints hide from pickers.
+  const index = { names: Object.create(null), serials: Object.create(null) }
+  if (!isList(nodes) || nodes.length > 4096) return index
+  for (let i = 0; i < nodes.length; i++) {
+    const name = nodeName(nodes[i])
+    const serial = nodeSerial(nodes[i])
+    if (name) index.names[name] = (index.names[name] || 0) + 1
+    if (serial) index.serials[serial] = (index.serials[serial] || 0) + 1
+  }
+  return index
+}
+function routeTargetSerial(node, index) {
+  const serial = nodeSerial(node)
+  return !index || (index.serials[serial] === 1 && index.names[nodeName(node)] === 1) ? serial : ""
+}
+function deviceRouteOptions(devices, defaultDevice, followKey, followFallback, labelFor, tr, index) {
   const followLabel = trText(tr, followKey, followFallback)
   const alwaysTemplate = trText(tr, "route.alwaysUse", "Always use %1")
   const formatAlways = name => String(alwaysTemplate).replace(/%1/g, () => String(name))
@@ -762,12 +786,12 @@ function deviceRouteOptions(devices, defaultDevice, followKey, followFallback, l
   const values = Array.isArray(devices) ? devices : []
   if (values.length > 4096) return []
   const limit = Math.min(values.length, 512)
-  const defSerial = nodeSerial(defaultDevice)
+  const defSerial = routeTargetSerial(defaultDevice, index)
   const counts = Object.create(null)
   const serials = new Array(limit)
   let defIdx = -1
   for (let i = 0; i < values.length; i++) {
-    const s = nodeSerial(values[i])
+    const s = routeTargetSerial(values[i], index)
     if (i < limit) serials[i] = s
     if (!s) continue
     counts[s] = (counts[s] || 0) + 1
@@ -783,15 +807,19 @@ function deviceRouteOptions(devices, defaultDevice, followKey, followFallback, l
       options.push({ value: "override:" + serials[i], label: formatAlways(labelFor(values[i])) })
   return options
 }
-const streamOutputOptions = (o, d, f, tr) => deviceRouteOptions(o, d, "route.followDefaultOutput", "Follow default output", f, tr)
-const recordingInputOptions = (i, d, f, tr) => deviceRouteOptions(i, d, "route.followDefaultInput", "Follow default input", f, tr)
-function streamCanChangeDestination(options, targetSerial) {
+const streamOutputOptions = (o, d, f, tr, g) => deviceRouteOptions(o, d, "route.followDefaultOutput", "Follow default output", f, tr, g)
+const recordingInputOptions = (i, d, f, tr, g) => deviceRouteOptions(i, d, "route.followDefaultInput", "Follow default input", f, tr, g)
+function streamCanChangeDestination(options, targetSerial, currentMode) {
   if (!targetSerial || !isList(options)) return false
+  let canFollowCurrent = false
+  let canKeepOverride = false
   for (let i = 0; i < options.length && i < 513; i++) {
     const parsed = parseStreamOutputOption(options[i] && typeof options[i] === "object" ? options[i].value : options[i])
     if (parsed.sink && parsed.sink !== targetSerial) return true
+    if (parsed.sink === targetSerial && parsed.mode === "default") canFollowCurrent = true
+    if (parsed.sink === targetSerial && parsed.mode === "override") canKeepOverride = true
   }
-  return false
+  return currentMode === "override" && canFollowCurrent && !canKeepOverride
 }
 function parseStreamOutputOption(value) {
   const text = String(value || "")
@@ -989,7 +1017,7 @@ if (typeof module !== "undefined") {
     normalizeAudioDiagnostics, balanceValue, audioMeterLevel, outputVolumeName,
     outputDefaultNode, usableInputNode, outputVolumeNode, audioProfileLabel,
     audioProfileOptions, audioCardsByBluetooth, friendlyDeviceLabel, nodeName, nodeProps,
-    nodeSerial, nodeObjectId, uniqueNodeSerial, streamOutputOptions, recordingInputOptions,
+    nodeSerial, nodeObjectId, uniqueNodeSerial, routeTargetIndex, routeTargetSerial, streamOutputOptions, recordingInputOptions,
     streamCanChangeDestination, parseStreamOutputOption, nodeLabel, isHeadphones, sinkGlyph,
     sourceGlyph, friendlyStreamLabel, streamLabelKey, streamLabelIsGeneric, rawStreamLabel,
     mprisPlayerLabel, mprisPlayerIsProxy, streamRepresentsMprisPlayer, mprisLabelsFor,

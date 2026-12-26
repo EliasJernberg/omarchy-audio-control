@@ -776,6 +776,10 @@ mod tests {
                 },
             );
         assert!(!input_available(&live_graph, &source));
+        let pending = json!({
+            "pendingDefaultRoutes": [{"app": "recorder", "direction": "recording"}]
+        });
+        let mut pending_signatures = Vec::new();
         for (mut active, available) in [(playback, false), (headset, true)] {
             let device = live_graph.devices.get_mut(&42).unwrap();
             let catalog = Arc::make_mut(&mut device.catalog);
@@ -831,11 +835,18 @@ mod tests {
             let planned = automation::routes(&live_graph, &rules);
             assert_eq!(planned.len(), 1);
             assert_eq!(planned[0].set.target.id, source.id);
+            // A pending default must wait until the headset input is live.
+            pending_signatures.push(automation::signature(&live_graph, &pending));
+            assert_eq!(
+                automation::routes(&live_graph, &pending).len(),
+                usize::from(available)
+            );
             if !available {
                 assert_ne!(before, automation::signature(&live_graph, &rules));
             }
             live_graph.metadata.remove("sm-settings");
         }
+        assert_ne!(pending_signatures[0], pending_signatures[1]);
         live_graph.devices.get_mut(&42).unwrap().catalog_ready = false;
         assert!(!input_available(&live_graph, &source));
         source.properties.remove("bluez5.loopback");

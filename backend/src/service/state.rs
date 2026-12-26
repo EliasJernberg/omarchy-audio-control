@@ -87,35 +87,22 @@ impl Service {
     pub(super) fn publish_graph(&self, graph: &native::Graph) {
         let tracked = graph.revs[REV_CATALOG] != 0;
         let fallback_fp = (!tracked).then(|| catalog_fingerprint(graph));
-        let changed = {
-            let mut cat = self.catalog.lock().unwrap_or_else(|e| e.into_inner());
-            if graph.sequence != 0 && graph.sequence <= cat.last_sequence {
-                return;
-            }
-            if graph.sequence != 0 {
-                cat.last_sequence = graph.sequence;
-            }
-            let same = cat.initialized
-                && cat.generation == graph.generation
-                && cat.ready == graph.ready
-                && cat.connected == graph.connected;
-            let ch = if tracked {
-                std::array::from_fn(|i| !same || cat.revs[i] != graph.revs[i])
-            } else {
-                let fp = fallback_fp.unwrap();
-                let c = !cat.initialized || cat.fingerprint != fp;
-                cat.fingerprint = fp;
-                [c, true, true, true]
-            };
-            cat.initialized = true;
-            cat.generation.clone_from(&graph.generation);
-            cat.ready = graph.ready;
-            cat.connected = graph.connected;
-            cat.revs = graph.revs;
-            ch
+        // Keep the revision cache and the watch snapshot in publication order.
+        let mut cat = self.catalog.lock().unwrap_or_else(|e| e.into_inner());
+        if graph.sequence != 0 && graph.sequence <= cat.last_sequence {
+            return;
+        }
+        let same = cat.initialized
+            && cat.generation == graph.generation
+            && cat.ready == graph.ready
+            && cat.connected == graph.connected;
+        let changed = if let Some(fp) = fallback_fp {
+            [!cat.initialized || cat.fingerprint != fp, true, true, true]
+        } else {
+            std::array::from_fn(|i| !same || cat.revs[i] != graph.revs[i])
         };
         let links = changed[REV_LINKS].then(|| json!(graph.links.values().collect::<Vec<_>>()));
-        // Build expensive fields outside the watch lock, in published order.
+        // Build expensive fields outside the watch lock.
         let routes = (changed[REV_CATALOG]
             || links
                 .as_ref()
@@ -162,6 +149,12 @@ impl Service {
             fields.push(("metadata", json!(graph.metadata)));
             fields.push(("policies", super::commands::policy_snapshot(graph)));
         }
+        #[cfg(test)]
+        tests::BEFORE_GRAPH_COMMIT.with(|before_commit| {
+            if let Some(before_commit) = before_commit.take() {
+                before_commit();
+            }
+        });
         self.update_state(|state| {
             if let Some((routes, outputs)) = routes {
                 state["routes"] = routes;
@@ -179,6 +172,17 @@ impl Service {
                 state[key] = value;
             }
         });
+        if graph.sequence != 0 {
+            cat.last_sequence = graph.sequence;
+        }
+        if let Some(fp) = fallback_fp {
+            cat.fingerprint = fp;
+        }
+        cat.initialized = true;
+        cat.generation.clone_from(&graph.generation);
+        cat.ready = graph.ready;
+        cat.connected = graph.connected;
+        cat.revs = graph.revs;
     }
 
     pub(super) async fn reload_stores(&self) -> Result<()> {
@@ -364,7 +368,14 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::super::Service;
-    use crate::native::Graph;
+    use crate::native::{Graph, Link, REV_LINKS};
+    use serde_json::json;
+    use std::cell::Cell;
+    use std::sync::{TryLockError, mpsc};
+
+    thread_local! {
+        pub(super) static BEFORE_GRAPH_COMMIT: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    }
 
     #[test]
     fn publish_graph_ignores_older_sequence_snapshots() {
@@ -388,6 +399,56 @@ mod tests {
         let state = service.state.borrow().clone();
         assert_eq!(state["connected"], true);
         assert_eq!(state["generation"], "gen-1");
+    }
+
+    #[test]
+    fn publish_graph_serializes_concurrent_link_updates() {
+        let service = Service::new().unwrap();
+        let mut older = Graph {
+            sequence: 1,
+            connected: true,
+            ready: true,
+            generation: "gen-links".into(),
+            revs: [1, 1, 1, 1],
+            ..Graph::default()
+        };
+        older.links.insert(
+            1,
+            Link {
+                id: 1,
+                output_node: 10,
+                input_node: 20,
+                state: "Active".into(),
+            },
+        );
+        let mut newer = older.clone();
+        newer.sequence += 1;
+        newer.revs[REV_LINKS] += 1;
+        newer.links.clear();
+
+        let (staged, staging) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let service = &service;
+            scope.spawn(move || {
+                BEFORE_GRAPH_COMMIT.set(Some(Box::new(move || {
+                    staged.send(()).unwrap();
+                    paused.recv().unwrap();
+                })));
+                service.publish_graph(&older);
+            });
+            staging.recv().unwrap();
+            let locked = matches!(service.catalog.try_lock(), Err(TryLockError::WouldBlock));
+            scope.spawn(|| service.publish_graph(&newer));
+            resume.send(()).unwrap();
+            assert!(locked, "Catalog lock was released before the watch commit");
+        });
+        assert_eq!(service.state.borrow()["links"], json!([]));
+
+        // A later snapshot with the same link revision must retain the removal.
+        newer.sequence += 1;
+        service.publish_graph(&newer);
+        assert_eq!(service.state.borrow()["links"], json!([]));
     }
 
     #[test]

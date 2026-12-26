@@ -244,7 +244,8 @@ Column {
       readonly property real volMax: root.isRec ? 1.5 : root.p.outputVolumeMaximum
       readonly property var curRoute: root.p.lookupRoute(node, root.isRec ? "recording" : "playback")
       readonly property var routeOpts: root.isRec ? root.p.recordingInputOptions : root.p.streamOutputOptions
-      readonly property bool routeMenuAvailable: Model.streamCanChangeDestination(routeOpts, curRoute ? String(curRoute.target || "") : "")
+      readonly property bool routeMenuAvailable: Model.streamCanChangeDestination(
+        routeOpts, curRoute ? String(curRoute.target || "") : "", curRoute ? curRoute.mode : "")
       readonly property real meterLevel: !ready ? 0 : Model.audioMeterLevel(
         peakMonitor.peaks, node && node.audio ? node.audio.volumes : null, peakMonitor.peak, volume, muted)
       readonly property string pos: root.bar ? root.bar.position : "left"

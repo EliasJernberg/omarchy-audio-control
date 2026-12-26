@@ -4914,9 +4914,6 @@ fn prop_automation_plans_unique_globally_and_recover_after_transient_duplicate()
                 .nodes
                 .insert(1, make_node(1, "101", target_name, "Audio/Sink", "Running"));
             let dup_state = if *dup_unbound { "" } else { "Idle" };
-            graph
-                .nodes
-                .insert(2, make_node(2, "102", target_name, "Audio/Sink", dup_state));
             let mut stream = make_node(10, "110", "vlc", "Stream/Output/Audio", "Running");
             stream
                 .properties
@@ -4929,14 +4926,25 @@ fn prop_automation_plans_unique_globally_and_recover_after_transient_duplicate()
                 "devices": {"aliases": {}, "favorites": [], "hidden": []}
             });
 
-            // While duplicate exists, automation must NOT emit a doomed plan.
-            let while_dup = automation::routes(&graph, &rules);
-            if !while_dup.is_empty() {
-                return Err("automation planned route despite global duplicate node name".into());
+            let eligible = automation::signature(&graph, &rules);
+            for class in ["Audio/Sink", "Video/Source", ""] {
+                graph
+                    .nodes
+                    .insert(2, make_node(2, "102", target_name, class, dup_state));
+                if !automation::routes(&graph, &rules).is_empty() {
+                    return Err(
+                        "automation planned route despite global duplicate node name".into(),
+                    );
+                }
+                if automation::signature(&graph, &rules) == eligible {
+                    return Err(format!(
+                        "duplicate {class:?} did not invalidate the route cache"
+                    ));
+                }
+                graph.nodes.remove(&2);
             }
 
             // Once transient duplicate disappears, automation must emit a valid plan accepted by route_endpoint.
-            graph.nodes.remove(&2);
             let after_clear = automation::routes(&graph, &rules);
             if after_clear.len() != 1 {
                 return Err(format!(
@@ -4954,6 +4962,43 @@ fn prop_automation_plans_unique_globally_and_recover_after_transient_duplicate()
             Ok(())
         },
     );
+}
+
+#[test]
+fn automation_rechecks_unlinked_target_when_fallback_flag_clears() {
+    let mut graph = make_graph("gen-fallback-recovery");
+    let mut sink = make_node(1, "101", "speakers", "Audio/Sink", "Idle");
+    sink.properties
+        .insert("wireplumber.is-fallback".into(), "true".into());
+    graph.nodes.insert(1, sink);
+    graph.nodes.insert(
+        2,
+        make_node(2, "102", "player", "Stream/Output/Audio", "Running"),
+    );
+    set_metadata(
+        &mut graph,
+        0,
+        "default.audio.sink",
+        r#"{"name":"speakers"}"#,
+        "Spa:String:JSON",
+    );
+    let mut live = graph.clone();
+    live.nodes
+        .get_mut(&1)
+        .unwrap()
+        .properties
+        .remove("wireplumber.is-fallback");
+    for rules in [
+        json!({"appRules": [{"app":"player", "direction":"playback", "target":"speakers"}]}),
+        json!({"pendingDefaultRoutes": [{"app":"player", "direction":"playback"}]}),
+    ] {
+        assert!(automation::routes(&graph, &rules).is_empty());
+        assert_eq!(automation::routes(&live, &rules).len(), 1);
+        assert_ne!(
+            automation::signature(&graph, &rules),
+            automation::signature(&live, &rules)
+        );
+    }
 }
 
 #[tokio::test]

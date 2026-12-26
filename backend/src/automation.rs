@@ -23,47 +23,62 @@ pub fn app(node: &Node) -> String {
     out
 }
 
+fn node_name_counts(graph: &Graph) -> FastMap<&str, usize> {
+    let mut counts = FastMap::default();
+    counts.reserve(graph.nodes.len());
+    // WirePlumber targets must be unambiguous across all classes, even unbound nodes.
+    for node in graph.nodes.values() {
+        *counts.entry(node.name.as_str()).or_default() += 1;
+    }
+    counts
+}
+
+// Keep the cache and planner in sync. Standby headset inputs accept overrides only.
+fn eligible_target(
+    graph: &Graph,
+    node: &Node,
+    counts: &FastMap<&str, usize>,
+) -> Option<(Direction, bool)> {
+    let dir = routing::endpoint_direction(node)?;
+    if counts.get(node.name.as_str()) != Some(&1)
+        || !routing::is_u64_str(&node.serial)
+        || !storage::is_valid_id(&node.name, 160)
+    {
+        return None;
+    }
+    let live = routing::endpoint_available(graph, node, dir);
+    (live || (dir == Direction::Recording && catalog::input_route_available(graph, node)))
+        .then_some((dir, live))
+}
+
 pub fn signature(graph: &Graph, rules: &Value) -> String {
-    let topology: Vec<_> = graph
-        .nodes
-        .values()
-        .filter_map(|n| {
-            let class = n.class();
-            (class.starts_with("Audio/") || class.starts_with("Stream/")).then(|| {
-                (
-                    n.id,
-                    &n.serial,
-                    &n.name,
-                    class,
-                    app(n),
-                    !n.state.is_empty(),
-                    class != "Audio/Sink" || catalog::output_available(graph, n),
-                )
-            })
-        })
-        .collect();
     let apps = rules["appRules"].as_array();
     let pending = rules["pendingDefaultRoutes"]
         .as_array()
         .is_some_and(|p| !p.is_empty());
-    let routes = (pending || apps.is_some_and(|a| !a.is_empty())).then(|| routing::snapshot(graph));
-    let loopbacks = apps
-        .is_some_and(|a| a.iter().any(|r| r["direction"] == "recording"))
-        .then(|| {
-            (
-                catalog::input_loopbacks(graph),
-                catalog::recording_route_loopbacks(graph),
-            )
-        });
+    let has_routes = pending || apps.is_some_and(|a| !a.is_empty());
+    let routes = has_routes.then(|| {
+        let counts = node_name_counts(graph);
+        let mut streams = Vec::new();
+        let mut targets = Vec::new();
+        for node in graph.nodes.values() {
+            if node.class().starts_with("Stream/") {
+                if let Some(dir) = routing::stream_direction(node) {
+                    streams.push((node.id, &node.serial, dir.name(), app(node)));
+                }
+            } else if let Some((dir, live)) = eligible_target(graph, node, &counts) {
+                targets.push((node.id, &node.serial, &node.name, dir.name(), live));
+            }
+        }
+        (streams, targets, routing::snapshot(graph))
+    });
     let defaults = pending.then(|| {
         [Direction::Playback, Direction::Recording].map(|d| routing::default_name(graph, d))
     });
     serde_json::to_string(&(
         &graph.generation,
         graph.ready,
-        topology,
         routes,
-        loopbacks,
         &rules["appRules"],
         &rules["pendingDefaultRoutes"],
         defaults,
@@ -145,11 +160,7 @@ pub fn routes(graph: &Graph, rules: &Value) -> Vec<PlannedRoute> {
     if apps.is_empty() && pending.is_empty() {
         return Vec::new();
     }
-    let mut name_counts = FastMap::default();
-    name_counts.reserve(graph.nodes.len());
-    for node in graph.nodes.values() {
-        *name_counts.entry(node.name.as_str()).or_insert(0usize) += 1;
-    }
+    let name_counts = node_name_counts(graph);
     for node in graph
         .nodes
         .values()
@@ -159,23 +170,11 @@ pub fn routes(graph: &Graph, rules: &Value) -> Vec<PlannedRoute> {
             if let Some(dir) = routing::stream_direction(node) {
                 streams.push((node, dir));
             }
-        } else if let Some(dir) = routing::endpoint_direction(node) {
-            if name_counts.get(node.name.as_str()).copied() != Some(1)
-                || !routing::is_u64_str(&node.serial)
-                || !storage::is_valid_id(&node.name, 160)
-            {
-                continue;
-            }
-            let live = routing::endpoint_available(graph, node, dir);
-            let available = live
-                || (dir == Direction::Recording && catalog::input_route_available(graph, node));
-            for (mode, ok) in [(Mode::Default, live), (Mode::Override, available)] {
-                if ok {
-                    endpoints.insert(
-                        (dir.name(), node.name.as_str(), mode as usize),
-                        (node, live),
-                    );
-                }
+        } else if let Some((dir, live)) = eligible_target(graph, node, &name_counts) {
+            let name = node.name.as_str();
+            endpoints.insert((dir.name(), name, Mode::Override as usize), (node, live));
+            if live {
+                endpoints.insert((dir.name(), name, Mode::Default as usize), (node, live));
             }
         }
     }
